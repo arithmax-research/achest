@@ -494,6 +494,39 @@ class MarketDataClient:
             result = result.sort_values("timestamp").reset_index(drop=True)
         return result
 
+    def definitions(
+        self,
+        symbols: str | Iterable[str],
+    ) -> pd.DataFrame:
+        """Fetch instrument definitions from Databento via the A Chest server.
+
+        Returns contract metadata including ``raw_symbol``, ``asset``,
+        ``expiration``, ``instrument_class``, ``product``, ``exchange``, etc.
+
+        Parameters
+        ----------
+        symbols : str or iterable of str
+            Futures symbols like ``["CL.FUT", "NG.FUT", "GC.FUT"]`` or a
+            comma-separated string ``"CL.FUT,NG.FUT,GC.FUT"``.
+
+        Returns
+        -------
+        pd.DataFrame
+            Instrument definition records from Databento's ``schema="definition"``
+            with ``stype_in="parent"``.
+        """
+        if isinstance(symbols, str):
+            symbols = [symbols]
+        symbols = list(symbols)
+
+        query = ",".join(symbols)
+        response = self._request("get", "/v1/definitions", params={"symbols": query})
+        response.raise_for_status()
+        data = response.json()
+        if not data:
+            return pd.DataFrame()
+        return pd.DataFrame(data)
+
     def _fetch_chunk(
         self,
         symbols: list[str],

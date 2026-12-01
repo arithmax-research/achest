@@ -583,6 +583,54 @@ def _quandl(symbol: str, request: DataRequest) -> pd.DataFrame:
     } for row in data.get("data", []))
 
 
+def _databento_definitions(symbols: list[str]) -> pd.DataFrame:
+    """Fetch instrument definitions from Databento for futures root symbols.
+
+    Uses schema="definition" with stype_in="parent" to return contract metadata
+    including raw_symbol, asset, expiration, instrument_class, etc.
+
+    Parameters
+    ----------
+    symbols : list[str]
+        User-facing symbols like ["CL.FUT", "NG.FUT", "GC.FUT"].  The .FUT
+        suffix is stripped to obtain the Databento parent root (CL, NG, GC).
+
+    Returns
+    -------
+    pd.DataFrame
+        Databento definition snapshot with columns such as
+        raw_symbol, asset, expiration, instrument_class, product, exchange, etc.
+    """
+    import databento as db
+
+    key = os.getenv("DATA_BENTO_API_KEY")
+    if not key:
+        raise RuntimeError("DATA_BENTO_API_KEY is not configured on the server")
+
+    # Map symbols to Databento parent-root format (e.g. CL.FUT, NG.FUT).
+    # stype_in="parent" expects [ROOT].FUT, [ROOT].SPOT, or [ROOT].OPT.
+    roots: list[str] = []
+    for s in symbols:
+        s = s.strip().upper()
+        if s.endswith(".FUT"):
+            roots.append(s)
+        elif s.isalpha():
+            roots.append(s + ".FUT")
+        else:
+            roots.append(s)
+
+    data = db.Historical(key=key).timeseries.get_range(
+        dataset="GLBX.MDP3",
+        symbols=roots,
+        schema="definition",
+        stype_in="parent",
+        start="2010-06-06",
+        end="2026-12-01",
+    ).to_df()
+
+    return data
+
+
 def _eulerpool(symbol: str, request: DataRequest) -> pd.DataFrame:
     """Fetch OHLCV data from Eulerpool API as a fallback provider.
 
@@ -635,6 +683,18 @@ def fetch(request: DataRequest) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame(columns=["symbol", "provider", "open", "high", "low", "close", "volume"])
     return pd.concat(frames).sort_index()
+
+
+def fetch_definitions(symbols: list[str]) -> pd.DataFrame:
+    """Fetch instrument definitions for futures symbols via Databento.
+
+    Returns a DataFrame with definition metadata (raw_symbol, asset, expiration,
+    instrument_class, etc.) plus a ``provider`` column set to ``databento``.
+    """
+    frame = _databento_definitions(symbols)
+    if not frame.empty:
+        frame.insert(0, "provider", "databento")
+    return frame
 
 
 # ── Lean format helpers ──────────────────────────────────────────────

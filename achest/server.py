@@ -21,6 +21,7 @@ from .service import (
     DataRequest,
     UnsupportedRequest,
     fetch,
+    fetch_definitions,
     select_provider,
     to_lean_zip,
     to_q_table,
@@ -179,6 +180,29 @@ def data(request: DownloadRequest) -> Response:
         return Response(output.getvalue(), media_type="application/octet-stream", headers={"Content-Disposition": "attachment; filename=market-data.parquet"})
     except Exception as error:
         raise HTTPException(status_code=502, detail=f"output serialization failed: {error}") from error
+
+
+@app.get("/v1/definitions", dependencies=[Depends(require_client_token)])
+def definitions(symbols: str = Query(..., description="Comma-separated symbol list, e.g. CL.FUT,NG.FUT,GC.FUT")) -> Response:
+    """Fetch instrument definitions (expirations, asset class, etc.) from Databento.
+
+    Query param ``symbols`` is comma-separated, e.g. ``?symbols=CL.FUT,NG.FUT,GC.FUT``.
+    Returns JSON array of definition records with columns such as raw_symbol, asset,
+    expiration, instrument_class, product, exchange.
+    """
+    symbol_list = [s.strip() for s in symbols.split(",") if s.strip()]
+    try:
+        frame = fetch_definitions(symbol_list)
+    except (UnsupportedRequest, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"provider request failed: {error}") from error
+
+    if frame.empty:
+        return Response("[]", media_type="application/json")
+
+    table = frame.reset_index(drop=True)
+    return Response(table.to_json(orient="records", date_format="iso"), media_type="application/json")
 
 
 @app.post("/v1/convert-local-zst", dependencies=[Depends(require_client_token)])
