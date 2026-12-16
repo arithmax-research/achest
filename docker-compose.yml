@@ -28,14 +28,41 @@ services:
       TIINGO_API_KEY: ${TIINGO_API_KEY:-}
       FRED_API_KEY: ${FRED_API_KEY:-}
       QUANDL_API_KEY: ${QUANDL_API_KEY:-}
+      MARKET_STACK_API: ${MARKET_STACK_API:-}
+      API_NINJAS_API: ${API_NINJAS_API:-}
+      SIM_FIN_API: ${SIM_FIN_API:-}
+      BUSINESS_QUANT: ${BUSINESS_QUANT:-}
+      TWELVE_DATA_API: ${TWELVE_DATA_API:-}
+      EOD_HISTORICAL_DATA_API: ${EOD_HISTORICAL_DATA_API:-}
+      ACHEST_CACHE_DIR: /app/.cache
+    volumes:
+      - achest_cache:/app/.cache
     networks:
       - default
       - proxy
 
+  qdaemon:
+    image: arithmax_chest-api:latest
+    container_name: achest-qdaemon
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:9999:9999"       # loopback q IPC for co-located kdb+/q on the Azure VM
+    environment:
+      ACHEST_DAEMON_IPC: "1"
+      ACHEST_DAEMON_LOCAL: "1"
+      ACHEST_CACHE_DIR: /app/.cache
+    volumes:
+      - achest_cache:/app/.cache
+      - ./achest-kdb-q:/app/achest-kdb-q:ro
+    command: ["python3", "/app/achest-kdb-q/achest_daemon.py", "--port", "9999"]
+    depends_on:
+      - api
+    networks:
+      - default
+
   qproxy:
-    # Opt-in only: `docker compose --profile q ...`.
-    # q is installed natively on the EC2 host, so this service is not part of
-    # the default API rebuild/deploy flow and is skipped unless requested.
     profiles:
       - q
     build:
@@ -63,3 +90,6 @@ networks:
   proxy:
     name: caddy-central_proxy
     external: true
+
+volumes:
+  achest_cache:

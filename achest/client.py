@@ -15,7 +15,7 @@ import pandas as pd
 
 from .service import classify_symbol, to_q_table
 
-_DEFAULT_BASE_URL = "https://achestv2.misango.me"
+_DEFAULT_BASE_URL = "https://achestv2.arithmaxresearch.tech"
 
 #: Transport-level exceptions that are safe to retry (transient network/SSL failures).
 _RETRYABLE_EXCEPTIONS = (
@@ -154,6 +154,8 @@ class MarketDataClient:
         max_workers: int = 4,
         chunk_days: int | None = None,
         eulerpool_direct: bool | None = None,
+        cache: bool = True,
+        cache_dir: str | None = None,
     ):
         """Market-data client.
 
@@ -176,6 +178,10 @@ class MarketDataClient:
         self._chunk_days = chunk_days
         self._eulerpool_direct = eulerpool_direct
         self._state: dict[str, bool] = {}  # caches resolved direct/server mode
+        self._cache = None
+        if cache:
+            from .cache import DataCache
+            self._cache = DataCache(cache_dir=cache_dir)
 
     def _euler(self) -> Any:
         """Lazy-import and return an EulerpoolProvider for direct access."""
@@ -452,9 +458,10 @@ class MarketDataClient:
     # ------------------------------------------------------------------
 
     def route(self, symbol: str, resolution: str = "daily", provider: str = "auto") -> dict:
-        response = self._request("get", "/v1/route", params={"symbol": symbol, "resolution": resolution, "provider": provider})
-        response.raise_for_status()
-        return response.json()
+        from .service import select_provider
+
+        selected = select_provider(symbol, provider, resolution)
+        return {"symbol": symbol, "resolution": resolution, "provider": selected}
 
     def get(
         self,
@@ -463,7 +470,7 @@ class MarketDataClient:
         end: date | str,
         resolution: str = "daily",
         provider: str = "auto",
-        format: str = "json",
+        format: str = "arrow",
     ) -> pd.DataFrame:
         if isinstance(symbols, str):
             symbols = [symbols]
@@ -472,26 +479,36 @@ class MarketDataClient:
         start_date = start if isinstance(start, date) else date.fromisoformat(str(start))
         end_date = end if isinstance(end, date) else date.fromisoformat(str(end))
 
+        cache_key = ("client/get", tuple(symbols), start_date.isoformat(), end_date.isoformat(), resolution, provider)
+        is_immutable = end_date < date.today()
+        if self._cache is not None:
+            cached = self._cache.get_frame(cache_key, is_immutable=is_immutable, ttl=30.0)
+            if cached is not None:
+                return cached
+
         chunks = _chunk_date_range(start_date, end_date, resolution, self._chunk_days)
 
         if len(chunks) <= 1:
-            return self._fetch_chunk(symbols, start, end, resolution, provider, format)
+            result = self._fetch_chunk(symbols, start, end, resolution, provider, format)
+        else:
+            # Parallel fetch across chunks
+            frames: list[pd.DataFrame] = []
+            with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
+                futures = {
+                    pool.submit(
+                        self._fetch_chunk, symbols, cs, ce, resolution, provider, format
+                    ): (cs, ce)
+                    for cs, ce in chunks
+                }
+                for future in as_completed(futures):
+                    frames.append(future.result())
 
-        # Parallel fetch across chunks
-        frames: list[pd.DataFrame] = []
-        with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
-            futures = {
-                pool.submit(
-                    self._fetch_chunk, symbols, cs, ce, resolution, provider, format
-                ): (cs, ce)
-                for cs, ce in chunks
-            }
-            for future in as_completed(futures):
-                frames.append(future.result())
+            result = pd.concat(frames, ignore_index=True)
+            if "timestamp" in result.columns:
+                result = result.sort_values("timestamp").reset_index(drop=True)
 
-        result = pd.concat(frames, ignore_index=True)
-        if "timestamp" in result.columns:
-            result = result.sort_values("timestamp").reset_index(drop=True)
+        if self._cache is not None and not result.empty:
+            self._cache.set_frame(cache_key, result, is_immutable=is_immutable)
         return result
 
     def definitions(
@@ -546,8 +563,16 @@ class MarketDataClient:
             "format": format,
         }
         response = self._request("post", "/v1/data", json=body)
+        if format == "arrow" and response.status_code == 422:
+            # Graceful fallback for older servers without Arrow IPC support
+            body["format"] = "json"
+            format = "json"
+            response = self._request("post", "/v1/data", json=body)
         response.raise_for_status()
 
+        if format == "arrow":
+            import pyarrow.ipc as pa_ipc
+            return pa_ipc.open_stream(BytesIO(response.content)).read_pandas()
         if format == "lean":
             return _read_lean_zip(response.content)
 

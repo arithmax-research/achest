@@ -6,12 +6,40 @@ if[0N~@[system;"which curl 2>/dev/null";0N];
 \d .achest
 
 / ── Configuration ──────────────────────────────────────────────────
-HTTPS_URL:"https://achestv2.misango.me"      / Caddy (TLS, works anywhere)
-HTTP_URL:"http://46.225.46.174:8001"          / FastAPI direct (no TLS, fast)
+HTTPS_URL:"https://achestv2.arithmaxresearch.tech" / Caddy/Cloudflare (TLS, works anywhere)
+HTTP_URL:$[count e:getenv`ACHEST_HTTP_URL; e; HTTPS_URL]  / override with ACHEST_HTTP_URL (e.g. http://127.0.0.1:8001 on the VM)
 TOKEN:getenv`DATA_API_TOKEN                   / defaults to ""
 BACKEND:`curl                                 / current transport
 DAEMON_HOST:`localhost
 DAEMON_PORT:9999
+
+/ -- In-q result cache --------------------------------------------
+/ Ranges that end before today never change, so they are kept for the life of
+/ the process; ranges touching today expire after CACHE_TTL_MS. Repeat calls
+/ are answered from q memory (microseconds) with no IPC/HTTP at all.
+CACHE:(`symbol$())!()                          / key -> (storedAt;immutable;table)
+CACHE_TTL_MS:30000
+CACHE_MAX:512
+HITS:0
+MISSES:0
+
+cacheKey:{[syms;st;en;res;prov] `$"|" sv .Q.s1 each (syms;st;en;res;prov)}
+
+cached:{[syms;st;en;res;prov;loader]
+  k:cacheKey[syms;st;en;res;prov];
+  if[k in key CACHE;
+    e:CACHE k;
+    if[(e 1) or ((.z.p-e 0)<`long$CACHE_TTL_MS*1000000);
+      HITS::HITS+1;
+      :e 2]];
+  MISSES::MISSES+1;
+  r:loader[];
+  CACHE::CACHE,(enlist k)!enlist (.z.p;en<.z.d;r);
+  if[CACHE_MAX<count CACHE; CACHE::neg[CACHE_MAX]#CACHE];
+  r }
+
+cacheClear:{[] CACHE::(`symbol$())!(); HITS::0; MISSES::0; count CACHE }
+cacheStats:{[] `entries`hits`misses!(count CACHE;HITS;MISSES) }
 
 / Switch transport backend at runtime.
 setBackend:{[b]
@@ -65,9 +93,12 @@ fetchSingle:{[syms;st;en;res;opts]
   prov:$[`provider in key opts; opts`provider; `auto];
   token:$[`token in key opts; opts`token; TOKEN];
   url:baseUrl[],"/v1/data";
-  raw:curlpost[mkpayload[syms;st;en;res;prov];token;url];
-  @[value;raw;{'"achest: parse failed: ",x,"\nraw:\n",y}[;raw]]
- }
+  loader:{[syms;st;en;res;prov;token;url;u]
+    raw:curlpost[mkpayload[syms;st;en;res;prov];token;url];
+    @[value;raw;{'"achest: parse failed: ",x,"\nraw:\n",y}[;raw]] }[syms;st;en;res;prov;token;url];
+  if[(`cache in key opts) and 0b~opts`cache; :loader[]];
+  cached[syms;st;en;res;prov;loader]
+  }
 
 / ── Public: fetch market data ──────────────────────────
 /   Options: chunks=N  — split date range into N parallel sub-queries
@@ -111,9 +142,10 @@ ipcConnect:{[host;port]
 
 ipcFetch:{[h;syms;st;en;res;prov]
   p:$[`~prov; `auto; prov];
-  r:h (`fetch; syms; st; en; res; p);
-  $[10h=type r; value r; r]
- }
+  cached[syms;st;en;res;p;{[h;syms;st;en;res;p;u]
+    r:h (`fetch; syms; st; en; res; p);
+    $[10h=type r; value r; r] }[h;syms;st;en;res;p]]
+  }
 
 ipcClose:{[h] hclose h; }
 
@@ -169,9 +201,9 @@ eulerIVSurface:{[ticker]
   r:@[read0; `$":",rfn; {"curl: error"}];
   @[system;"rm -f ",rfn;0N];
   if[0h=type r; r:raze r];
-  if[not 10h=type r; :'`euler_surface_failed];
+  if[not 10h=type r; 'euler_surface_failed];
   qtable:@[value; r; {'"eulerIVSurface parse failed: ",x}];
-  if[not 98h=type qtable; :'`euler_surface_not_table];
+  if[not 98h=type qtable; 'euler_surface_not_table];
   / Build return dict from the flat table
   strikesUse:exec distinct strike from qtable;
   dteUse:exec distinct dte from qtable;
@@ -184,4 +216,4 @@ eulerIVSurface:{[ticker]
 
 / Alias at root level for convenience
 if[not `ivSurface in key `;
-  ivSurface:.achest.eulerIVSurface]
+  ivSurface:eulerIVSurface]

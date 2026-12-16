@@ -27,7 +27,9 @@ from .service import (
     to_q_table,
     convert_local_zst_to_lean,
 )
+from .cache import get_cache
 from .hot_universe import is_hot
+from .router import get_router
 
 load_dotenv()
 app = FastAPI(title="Central Market Data API", version="0.5.0")
@@ -35,42 +37,39 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)  # compress responses >1KB
 
 _DATA_CACHE_TTL = float(os.getenv("DATA_CACHE_TTL_SECONDS", "60"))
 _HOT_CACHE_TTL = float(os.getenv("HOT_CACHE_TTL_SECONDS", "30"))
-_DATA_CACHE_MAX_ENTRIES = int(os.getenv("DATA_CACHE_MAX_ENTRIES", "256"))
-_data_cache: dict[tuple, tuple[float, Any]] = {}
-_data_cache_lock = threading.Lock()
+_FUNDAMENTALS_CACHE_TTL = float(os.getenv("FUNDAMENTALS_CACHE_TTL_SECONDS", "300"))
+_EXTENDED_CACHE_TTL = float(os.getenv("EXTENDED_CACHE_TTL_SECONDS", "60"))
 
 
 def _data_cache_key(request: DownloadRequest) -> tuple:
     return (
+        "v1/data",
         tuple(request.symbols),
-        request.start,
-        request.end,
+        request.start.isoformat(),
+        request.end.isoformat(),
         request.resolution,
         request.provider,
     )
 
 
-def _cached_frame(request: DownloadRequest) -> Any:
+def _load_or_fetch_frame(request: DownloadRequest) -> Any:
+    cache = get_cache()
     key = _data_cache_key(request)
-    now = time.monotonic()
-    with _data_cache_lock:
-        cached = _data_cache.get(key)
-        if cached is None:
-            return None
-        stored_at, frame = cached
-        ttl = _HOT_CACHE_TTL if is_hot(request.symbols) else _DATA_CACHE_TTL
-        if now - stored_at >= ttl:
-            del _data_cache[key]
-            return None
-        return frame.copy(deep=True)
+    is_immutable = request.end < date.today()
+    ttl = _HOT_CACHE_TTL if is_hot(request.symbols) else _DATA_CACHE_TTL
+    cached = cache.get_frame(key, is_immutable=is_immutable, ttl=ttl)
+    if cached is not None:
+        return cached
 
+    def _loader():
+        again = cache.get_frame(key, is_immutable=is_immutable, ttl=ttl)
+        if again is not None:
+            return again
+        df = fetch(DataRequest(request.symbols, request.start, request.end, request.resolution, request.provider))
+        cache.set_frame(key, df, is_immutable=is_immutable)
+        return df
 
-def _store_frame(request: DownloadRequest, frame: Any) -> None:
-    key = _data_cache_key(request)
-    with _data_cache_lock:
-        _data_cache[key] = (time.monotonic(), frame.copy(deep=True))
-        while len(_data_cache) > _DATA_CACHE_MAX_ENTRIES:
-            del _data_cache[next(iter(_data_cache))]
+    return cache.singleflight.do(key, _loader)
 
 
 class DownloadRequest(BaseModel):
@@ -91,8 +90,8 @@ class DownloadRequest(BaseModel):
     @field_validator("format")
     @classmethod
     def valid_format(cls, value: str) -> str:
-        if value not in {"json", "csv", "parquet", "lean", "q"}:
-            raise ValueError("format must be json, csv, parquet, lean, or q")
+        if value not in {"json", "csv", "parquet", "arrow", "lean", "q"}:
+            raise ValueError("format must be json, csv, parquet, arrow, lean, or q")
         return value
 
 
@@ -112,10 +111,66 @@ def require_client_token(authorization: str | None = Header(default=None)) -> No
 
 # ── helpers ───────────────────────────────────────────────────────────────
 
+_eulerpool_singleton: Any = None
+_eulerpool_lock = threading.Lock()
+
+
 def _get_eulerpool() -> Any:
-    """Lazy-import and return an EulerpoolProvider instance."""
-    from .eulerpool_provider import EulerpoolProvider
-    return EulerpoolProvider()
+    """Lazy-import and return a shared singleton EulerpoolProvider instance."""
+    global _eulerpool_singleton
+    if _eulerpool_singleton is None:
+        with _eulerpool_lock:
+            if _eulerpool_singleton is None:
+                from .eulerpool_provider import EulerpoolProvider
+                _eulerpool_singleton = EulerpoolProvider()
+    return _eulerpool_singleton
+
+
+def _cached_eulerpool(key: tuple, ttl: float, loader) -> Any:
+    """Thread-safe RAM + SQLite TTL cache with singleflight coalescing."""
+    cache = get_cache()
+    hit, payload = cache.get_json(key, ttl=ttl)
+    if hit:
+        return payload
+
+    def _load():
+        hit2, payload2 = cache.get_json(key, ttl=ttl)
+        if hit2:
+            return payload2
+        val = loader()
+        cache.set_json(key, val, ttl=ttl)
+        return val
+
+    return cache.singleflight.do(("ext", key), _load)
+
+
+def _fundamentals_with_offload(identifier: str, data_type: str, eulerpool_loader) -> Any:
+    """Serve fundamentals from cache; fall back to cheaper providers if Eulerpool errors or when offload is enabled."""
+    def _load():
+        offload = os.getenv("OFFLOAD_FUNDAMENTALS", "0") == "1"
+        if offload:
+            from .providers_extra import fetch_eodhd_fundamentals, fetch_simfin_fundamentals
+            for fn in (fetch_simfin_fundamentals, fetch_eodhd_fundamentals):
+                try:
+                    res = fn(identifier, data_type)
+                    if res:
+                        return res
+                except Exception:
+                    pass
+        try:
+            return eulerpool_loader()
+        except Exception:
+            from .providers_extra import fetch_eodhd_fundamentals, fetch_simfin_fundamentals
+            for fn in (fetch_simfin_fundamentals, fetch_eodhd_fundamentals):
+                try:
+                    res = fn(identifier, data_type)
+                    if res:
+                        return res
+                except Exception:
+                    pass
+            raise
+
+    return _cached_eulerpool(("fundamentals", data_type, identifier.upper()), _FUNDAMENTALS_CACHE_TTL, _load)
 
 
 def _json_response(data: Any) -> Response:
@@ -132,6 +187,14 @@ def providers() -> dict:
     return {"providers": PROVIDER_CAPABILITIES}
 
 
+@app.get("/v1/router/stats", dependencies=[Depends(require_client_token)])
+def router_stats() -> dict:
+    return {
+        "providers": get_router().stats(),
+        "cache": get_cache().stats(),
+    }
+
+
 @app.get("/v1/route", dependencies=[Depends(require_client_token)])
 def route(symbol: str, resolution: str = Query(default="daily"), provider: str = Query(default="auto")) -> dict[str, str]:
     try:
@@ -144,16 +207,22 @@ def route(symbol: str, resolution: str = Query(default="daily"), provider: str =
 @app.post("/v1/data", dependencies=[Depends(require_client_token)])
 def data(request: DownloadRequest) -> Response:
     try:
-        frame = _cached_frame(request)
-        if frame is None:
-            frame = fetch(DataRequest(request.symbols, request.start, request.end, request.resolution, request.provider))
-            _store_frame(request, frame)
+        frame = _load_or_fetch_frame(request)
     except (UnsupportedRequest, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except Exception as error:
         raise HTTPException(status_code=502, detail=f"provider request failed: {error}") from error
     table = frame.reset_index(names="timestamp")
     try:
+        if request.format == "arrow":
+            import pyarrow as pa
+            import pyarrow.ipc as pa_ipc
+
+            arrow_tbl = pa.Table.from_pandas(table, preserve_index=False)
+            sink = pa.BufferOutputStream()
+            with pa_ipc.new_stream(sink, arrow_tbl.schema) as writer:
+                writer.write_table(arrow_tbl)
+            return Response(sink.getvalue().to_pybytes(), media_type="application/vnd.apache.arrow.stream")
         if request.format == "json":
             return Response(table.to_json(orient="records", date_format="iso"), media_type="application/json")
         if request.format == "csv":
@@ -250,27 +319,27 @@ def serve_achest_q() -> FileResponse:
 @app.get("/v1/eulerpool/fundamentals/profile/{identifier}", dependencies=[Depends(require_client_token)])
 def eulerpool_profile(identifier: str, language: str = Query(default="en")):
     """Company profile: description, sector, employees, website."""
-    return _json_response(_get_eulerpool().company_profile(identifier, language))
+    return _json_response(_cached_eulerpool(("profile", identifier.upper(), language), _FUNDAMENTALS_CACHE_TTL, lambda: _get_eulerpool().company_profile(identifier, language)))
 
 @app.get("/v1/eulerpool/fundamentals/overview/{identifier}", dependencies=[Depends(require_client_token)])
 def eulerpool_overview(identifier: str):
     """Compact overview: P/E, P/S, div yield, 52w range, fair value."""
-    return _json_response(_get_eulerpool().company_overview(identifier))
+    return _json_response(_fundamentals_with_offload(identifier, "overview", lambda: _get_eulerpool().company_overview(identifier)))
 
 @app.get("/v1/eulerpool/fundamentals/income/{identifier}", dependencies=[Depends(require_client_token)])
 def eulerpool_income(identifier: str):
     """Annual income statements."""
-    return _json_response(_get_eulerpool().income_statement(identifier).to_dict(orient="records"))
+    return _json_response(_fundamentals_with_offload(identifier, "income", lambda: _get_eulerpool().income_statement(identifier).to_dict(orient="records")))
 
 @app.get("/v1/eulerpool/fundamentals/balance/{identifier}", dependencies=[Depends(require_client_token)])
 def eulerpool_balance(identifier: str):
     """Annual balance sheets."""
-    return _json_response(_get_eulerpool().balance_sheet(identifier).to_dict(orient="records"))
+    return _json_response(_fundamentals_with_offload(identifier, "balance", lambda: _get_eulerpool().balance_sheet(identifier).to_dict(orient="records")))
 
 @app.get("/v1/eulerpool/fundamentals/cashflow/{identifier}", dependencies=[Depends(require_client_token)])
 def eulerpool_cashflow(identifier: str):
     """Annual cash-flow statements."""
-    return _json_response(_get_eulerpool().cash_flow_statement(identifier).to_dict(orient="records"))
+    return _json_response(_fundamentals_with_offload(identifier, "cashflow", lambda: _get_eulerpool().cash_flow_statement(identifier).to_dict(orient="records")))
 
 @app.get("/v1/eulerpool/fundamentals/metrics/{identifier}", dependencies=[Depends(require_client_token)])
 def eulerpool_metrics(identifier: str):
@@ -358,7 +427,7 @@ def eulerpool_swot(identifier: str):
 @app.get("/v1/eulerpool/macro/country-risk", dependencies=[Depends(require_client_token)])
 def eulerpool_country_risk(region: str | None = Query(default=None)):
     """Equity risk premiums for 249 countries."""
-    return _json_response(_get_eulerpool().country_risk(region).to_dict(orient="records"))
+    return _json_response(_cached_eulerpool(("macro", "country-risk", region), _FUNDAMENTALS_CACHE_TTL, lambda: _get_eulerpool().country_risk(region).to_dict(orient="records")))
 
 @app.get("/v1/eulerpool/macro/calendar", dependencies=[Depends(require_client_token)])
 def eulerpool_macro_calendar(start: str | None = Query(None), end: str | None = Query(None), countries: str | None = Query(None)):
@@ -395,7 +464,7 @@ def eulerpool_crypto_analysis(symbol: str):
 @app.get("/v1/eulerpool/crypto/fear-greed", dependencies=[Depends(require_client_token)])
 def eulerpool_crypto_fear_greed(days: int = Query(default=90)):
     """Crypto Fear & Greed history."""
-    return _json_response(_get_eulerpool().crypto_fear_greed(days).to_dict(orient="records"))
+    return _json_response(_cached_eulerpool(("crypto", "fear-greed", days), _EXTENDED_CACHE_TTL, lambda: _get_eulerpool().crypto_fear_greed(days).to_dict(orient="records")))
 
 @app.get("/v1/eulerpool/crypto/funding-rates/{symbol}", dependencies=[Depends(require_client_token)])
 def eulerpool_funding_rates(symbol: str, days: int = Query(default=30)):
@@ -473,7 +542,7 @@ def eulerpool_unusual_options(min_volume: int = Query(default=1000), limit: int 
 @app.get("/v1/eulerpool/options/vix-term-structure", dependencies=[Depends(require_client_token)])
 def eulerpool_vix_term_structure(days: int = Query(default=30)):
     """VIX futures term structure."""
-    return _json_response(_get_eulerpool().vix_term_structure(days).to_dict(orient="records"))
+    return _json_response(_cached_eulerpool(("options", "vix-term-structure", days), _EXTENDED_CACHE_TTL, lambda: _get_eulerpool().vix_term_structure(days).to_dict(orient="records")))
 
 @app.get("/v1/eulerpool/options/chain-historical/{ticker}", dependencies=[Depends(require_client_token)])
 def eulerpool_options_chain_historical(

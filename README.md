@@ -12,7 +12,7 @@
   <p align="center">
     <a href="https://pypi.org/project/arithmaxchest/"><img src="https://img.shields.io/pypi/v/arithmaxchest?color=4B8BBE&label=PyPI" alt="PyPI"></a>
     <a href="https://pypi.org/project/arithmaxchest/"><img src="https://img.shields.io/pypi/pyversions/arithmaxchest?color=4B8BBE" alt="Python Versions"></a>
-    <a href="https://achestv2.misango.me/health"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fachestv2.misango.me%2Fhealth&query=%24.status&label=system&success_message=ok&color=green&failed_color=red" alt="API Status"></a>
+    <a href="https://achestv2.arithmaxresearch.tech/health"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fachestv2.arithmaxresearch.tech%2Fhealth&query=%24.status&label=system&success_message=ok&color=green&failed_color=red" alt="API Status"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
   </p>
 </p>
@@ -74,7 +74,7 @@ Supported resolutions depend on the selected provider:
 | `weekly`, `monthly` | Provider-supported low-frequency data |
 | `quarterly`, `annual` | Economic and fundamental series where supported |
 
-With `provider="auto"`, routing considers asset class, resolution, and configured credentials. Providers implemented by the service are `yahoo`, `binance`, `massive`, `databento`, `alpaca`, `tiingo`, `alpha_vantage`, `fred`, `quandl`, and `eulerpool`. A manually selected provider is validated against its capabilities before the request is sent.
+With `provider="auto"`, cost-aware routing (`achest/router.py`) distributes load across configured providers by cost tier, sliding-window RPM utilization, and rolling latency EMA, with automatic circuit-breaker failover on HTTP 429/5xx/empty responses. All 16 providers implemented by the service are `yahoo`, `binance`, `massive`, `databento`, `alpaca`, `tiingo`, `alpha_vantage`, `fred`, `quandl`, `eulerpool`, `twelve_data`, `marketstack`, `eodhd`, `api_ninjas`, `simfin`, and `business_quant`. A manually selected provider is validated against its capabilities before the request is sent.
 
 ```python
 with MarketDataClient() as client:
@@ -150,7 +150,7 @@ The same data is available through the FastAPI server:
 
 ```bash
 curl -H "Authorization: Bearer $DATA_API_TOKEN" \
-  "https://achestv2.misango.me/v1/eulerpool/options/chain-historical/AAPL?start=2025-01-01&end=2025-03-31&expiration=2025-03-21"
+  "https://achestv2.arithmaxresearch.tech/v1/eulerpool/options/chain-historical/AAPL?start=2025-01-01&end=2025-03-31&expiration=2025-03-21"
 ```
 
 ## Saving and Q Tables
@@ -227,7 +227,7 @@ If you already use PyKX, the Python `MarketDataClient` works inside q too:
 import pandas as pd
 from achest import MarketDataClient
 
-client = MarketDataClient('https://achestv2.misango.me')
+client = MarketDataClient('https://achestv2.arithmaxresearch.tech')
 raw = client.get(['BTCUSDT'], '2026-09-01', '2026-09-23', 'minute')
 client.close()
 
@@ -280,7 +280,7 @@ The q client requires `curl` and works with any q version. No token is needed wh
 
 ## Authentication and Configuration
 
-The hosted Chest API is `https://achestv2.misango.me`. Pass a server token with `token=` when the deployment requires one:
+The hosted Chest API is `https://achestv2.arithmaxresearch.tech`. Pass a server token with `token=` when the deployment requires one:
 
 ```python
 client = MarketDataClient(
@@ -289,27 +289,26 @@ client = MarketDataClient(
 )
 ```
 
-Provider credentials belong on the server, not in application code. Common variables are `DATA_API_TOKEN`, `DATA_BENTO_API_KEY`, `MASSIVE_API_KEY`, `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`, `BINANCE_API_KEY`, `TIINGO_API_KEY`, `ALPHA_VANTAGE_API_KEY`, `FRED_API_KEY`, `QUANDL_API_KEY`, and `EULERPOOL_API_KEY` (or `EULER_TOKEN`).
+Provider credentials belong on the server, not in application code. Supported variables include `DATA_API_TOKEN`, `DATA_BENTO_API_KEY` (or `DATABENTO_API_KEY`), `MASSIVE_API_KEY`, `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`, `BINANCE_API_KEY`, `TIINGO_API_KEY`, `ALPHA_VANTAGE_API_KEY`, `FRED_API_KEY`, `QUANDL_API_KEY`, `EULERPOOL_API_KEY` (or `EULER_TOKEN`), `TWELVE_DATA_API`, `MARKET_STACK_API`, `EOD_HISTORICAL_DATA_API`, `API_NINJAS_API`, `SIM_FIN_API`, and `BUSINESS_QUANT`.
 
 ## Data Pipeline
 
 `Data_Pipeline/` contains provider-specific downloaders, validation utilities, configuration, and the interactive pipeline entry point. It supports bulk historical collection for equities, crypto, futures, options, forex, macro data, and alternative sources. See [documentation.md](documentation.md) for provider routing, deployment, environment setup, and API details.
 
-## Self-Hosting
+## Self-Hosting & Azure Deployment
 
 ```bash
-pip install arithmaxchest[all]
-uvicorn achest.server:app --host 0.0.0.0 --port 8000
+docker compose up -d --build
 ```
 
-The data endpoint keeps a bounded in-process cache for repeated IPC or HTTP
-requests. Configure it with `DATA_CACHE_TTL_SECONDS` (default `60`),
-`HOT_CACHE_TTL_SECONDS` (default `30`), and `DATA_CACHE_MAX_ENTRIES` (default
-`256`). The configured hot universe covers selected US, Hong Kong, Korean, UK,
-commodity, leveraged ETF, and crypto symbols. Futures and options remain
-on-demand and are not prefetched. Each server worker has its own cache.
+This starts two services sharing a persistent `achest_cache` volume:
+- **`achest-api`** (`:8001 -> :8000`): FastAPI service (2 `uvicorn` workers, `/health` check) with `/health`, `/v1/providers`, `/v1/router/stats`, `/v1/route`, `/v1/data` (`arrow`, `json`, `csv`, `parquet`, `lean`, `q`), `/v1/definitions`, and `/v1/eulerpool/...`.
+- **`achest-qdaemon`** (`127.0.0.1:9999`): Native kdb+/q IPC daemon (`ACHEST_DAEMON_IPC=1`, `ACHEST_DAEMON_LOCAL=1`) returning native q tables (type `98`) directly from the shared cache (~0.02 ms in-q cache, ~0.13 ms IPC cache hit).
 
-The FastAPI service exposes `/health`, `/v1/providers`, `/v1/route`, `/v1/data`, and the extended `/v1/eulerpool/...` endpoints. Docker and EC2 deployment files are included in the repository.
+### Caching & Performance Architecture
+- **Multi-layer Server Cache (`achest/cache.py`)**: L1 RAM LRU + L2 persistent disk cache (`ACHEST_CACHE_DIR=/app/.cache`). Immutable historical ranges (`end < today`) are stored permanently as `.parquet` files; Eulerpool/extended JSON responses are persisted in SQLite (`extended_cache.db`, WAL mode). `Singleflight` coalesces concurrent misses into a single upstream call.
+- **Apache Arrow IPC**: `MarketDataClient` defaults to `format="arrow"` (`application/vnd.apache.arrow.stream`) and includes a local L1 cache (`cache=True`, sub-ms repeat hits).
+- **Azure VM + Cloudflare Tunnel**: Deployed on Azure (`feenqr-dev-vm`, `southafricanorth`) behind `caddy-central` and `feenqr-cloudflared` (connected to `caddy-central_proxy`), serving `https://achestv2.arithmaxresearch.tech`.
 
 ## Why Arithmax Chest?
 
@@ -325,4 +324,4 @@ MIT
 
 ---
 
-*Built by [Arithmax Research](https://achestv2.misango.me). Market data for the next generation of analysts and algorithms.*
+*Built by [Arithmax Research](https://achestv2.arithmaxresearch.tech). Market data for the next generation of analysts and algorithms.*

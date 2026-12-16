@@ -5,10 +5,21 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 import os
 import threading
+import time as _time
 from typing import Iterable
 
 import pandas as pd
 import requests
+
+from .providers_extra import (
+    fetch_api_ninjas,
+    fetch_business_quant,
+    fetch_eodhd,
+    fetch_marketstack,
+    fetch_simfin,
+    fetch_twelve_data,
+)
+from .router import get_router
 
 
 @dataclass(frozen=True)
@@ -60,6 +71,30 @@ PROVIDER_CAPABILITIES = {
     "eulerpool": {
         "assets": {"equity", "etf", "index", "crypto", "forex", "futures", "economic", "commodity", "options"},
         "resolutions": {"daily", "weekly", "monthly"},
+    },
+    "twelve_data": {
+        "assets": {"equity", "etf", "index", "crypto", "forex"},
+        "resolutions": {"minute", "hour", "daily", "weekly", "monthly"},
+    },
+    "marketstack": {
+        "assets": {"equity", "etf"},
+        "resolutions": {"minute", "hour", "daily"},
+    },
+    "eodhd": {
+        "assets": {"equity", "etf", "index", "crypto", "forex"},
+        "resolutions": {"daily", "weekly", "monthly"},
+    },
+    "api_ninjas": {
+        "assets": {"equity", "forex", "commodity"},
+        "resolutions": {"daily"},
+    },
+    "simfin": {
+        "assets": {"equity"},
+        "resolutions": {"daily"},
+    },
+    "business_quant": {
+        "assets": {"equity"},
+        "resolutions": {"daily"},
     },
 }
 FUTURES_ROOTS = {"ES", "NQ", "YM", "RTY", "CL", "GC", "SI", "ZB", "ZN", "NG", "ZS", "ZC", "ZW"}
@@ -228,6 +263,12 @@ _PROVIDER_KEY_MAP = {
     "binance": "BINANCE_API_KEY",   # requires API key
     "yahoo": "",                     # public API, no key required
     "eulerpool": "EULERPOOL_API_KEY",
+    "twelve_data": "TWELVE_DATA_API",
+    "marketstack": "MARKET_STACK_API",
+    "eodhd": "EOD_HISTORICAL_DATA_API",
+    "api_ninjas": "API_NINJAS_API",
+    "simfin": "SIM_FIN_API",
+    "business_quant": "BUSINESS_QUANT",
 }
 
 
@@ -236,9 +277,10 @@ def _provider_key_configured(provider: str) -> bool:
     env_var = _PROVIDER_KEY_MAP.get(provider, "")
     if not env_var:
         return True
-    # Eulerpool supports both EULERPOOL_API_KEY and EULER_TOKEN
     if provider == "eulerpool":
         return bool(os.getenv("EULERPOOL_API_KEY") or os.getenv("EULER_TOKEN"))
+    if provider == "databento":
+        return bool(os.getenv("DATA_BENTO_API_KEY") or os.getenv("DATABENTO_API_KEY"))
     return bool(os.getenv(env_var))
 
 
@@ -251,20 +293,16 @@ def select_provider(symbol: str, requested: str, resolution: str) -> str:
         if not _provider_key_configured(requested):
             raise UnsupportedRequest(f"Provider {requested!r} is not configured on this server (missing API key)")
         return requested
-    preferences = {
-        "futures": ["databento", "massive", "eulerpool"],
-        "crypto": ["binance", "yahoo", "tiingo", "alpha_vantage", "eulerpool"],
-        "equity": ["yahoo", "alpaca", "tiingo", "alpha_vantage", "eulerpool"],
-        "etf": ["yahoo", "alpaca", "tiingo", "eulerpool"],
-        "index": ["yahoo", "alpaca", "tiingo", "eulerpool"],
-        "economic": ["fred", "quandl", "eulerpool"],
-        "options": ["eulerpool"],
-        "commodity": ["eulerpool"],
-    }.get(asset, ["yahoo", "eulerpool"])
-    for provider in preferences:
-        if resolution in PROVIDER_CAPABILITIES[provider]["resolutions"] and _provider_key_configured(provider):
-            return provider
-    raise UnsupportedRequest(f"No provider supports {asset} at {resolution} resolution")
+    ranked = get_router().rank_providers(
+        asset=asset,
+        resolution=resolution,
+        configured_fn=_provider_key_configured,
+        capabilities=PROVIDER_CAPABILITIES,
+        requested="auto",
+    )
+    if not ranked:
+        raise UnsupportedRequest(f"No provider supports {asset} at {resolution} resolution")
+    return ranked[0]
 
 
 def _as_datetime(value: date, end_of_day: bool = False) -> datetime:
@@ -659,19 +697,76 @@ def _eulerpool(symbol: str, request: DataRequest) -> pd.DataFrame:
     return ep.equity_quotes(symbol, request.start, request.end)
 
 
+_FETCHERS = {
+    "yahoo": _yahoo,
+    "binance": _binance,
+    "massive": _massive,
+    "databento": _databento,
+    "fred": _fred,
+    "alpaca": _alpaca,
+    "tiingo": _tiingo,
+    "alpha_vantage": _alpha_vantage,
+    "quandl": _quandl,
+    "eulerpool": _eulerpool,
+    "twelve_data": fetch_twelve_data,
+    "marketstack": fetch_marketstack,
+    "eodhd": fetch_eodhd,
+    "api_ninjas": fetch_api_ninjas,
+    "simfin": fetch_simfin,
+    "business_quant": fetch_business_quant,
+}
+
+
 def fetch_symbol(request: DataRequest, symbol: str) -> tuple[str, pd.DataFrame]:
-    provider = select_provider(symbol, request.provider, request.resolution)
-    fetchers = {"yahoo": _yahoo, "binance": _binance, "massive": _massive,
-                "databento": _databento, "fred": _fred,
-                "alpaca": _alpaca, "tiingo": _tiingo,
-                "alpha_vantage": _alpha_vantage, "quandl": _quandl,
-                "eulerpool": _eulerpool}
-    frame = fetchers[provider](symbol, request)
-    if not frame.empty:
-        frame.index = pd.to_datetime(frame.index, utc=True)
-        frame.insert(0, "symbol", symbol)
-        frame.insert(1, "provider", provider)
-    return provider, frame
+    asset = classify_symbol(symbol)
+    router = get_router()
+    if request.provider != "auto":
+        candidates = [select_provider(symbol, request.provider, request.resolution)]
+    else:
+        candidates = router.rank_providers(
+            asset=asset,
+            resolution=request.resolution,
+            configured_fn=_provider_key_configured,
+            capabilities=PROVIDER_CAPABILITIES,
+            requested="auto",
+        )
+        if not candidates:
+            raise UnsupportedRequest(f"No provider supports {asset} at {request.resolution} resolution")
+
+    last_error: Exception | None = None
+    for provider in candidates:
+        router.mark_attempt(provider)
+        t0 = _time.perf_counter()
+        try:
+            frame = _FETCHERS[provider](symbol, request)
+            elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+            if frame is not None and not frame.empty:
+                router.record_success(provider, elapsed_ms)
+                frame = frame.copy()
+                # Some providers (e.g. Binance) return prices as strings; normalize so
+                # every output format (Arrow, parquet, q) sees numeric columns.
+                for _col in ("open", "high", "low", "close", "volume"):
+                    if _col in frame.columns:
+                        frame[_col] = pd.to_numeric(frame[_col], errors="coerce")
+                frame.index = pd.to_datetime(frame.index, utc=True)
+                frame.insert(0, "symbol", symbol)
+                frame.insert(1, "provider", provider)
+                return provider, frame
+            # Empty result: if explicit provider, return empty; if auto, try next candidate
+            if request.provider != "auto":
+                router.record_success(provider, elapsed_ms)
+                return provider, pd.DataFrame(columns=["symbol", "provider", "open", "high", "low", "close", "volume"])
+        except Exception as exc:
+            err_msg = str(exc)
+            is_rl = "429" in err_msg or "rate limit" in err_msg.lower() or "too many requests" in err_msg.lower()
+            router.record_failure(provider, is_rate_limit=is_rl)
+            last_error = exc
+            if request.provider != "auto":
+                raise
+
+    if last_error is not None:
+        raise last_error
+    return candidates[0], pd.DataFrame(columns=["symbol", "provider", "open", "high", "low", "close", "volume"])
 
 
 def fetch(request: DataRequest) -> pd.DataFrame:
@@ -679,7 +774,20 @@ def fetch(request: DataRequest) -> pd.DataFrame:
         raise UnsupportedRequest("start must be before or equal to end")
     if not request.symbols:
         raise UnsupportedRequest("at least one symbol is required")
-    frames = [frame for symbol in request.symbols if not (frame := fetch_symbol(request, symbol)[1]).empty]
+
+    if len(request.symbols) == 1:
+        _, frame = fetch_symbol(request, request.symbols[0])
+        frames = [frame] if not frame.empty else []
+    else:
+        frames = []
+        max_workers = min(8, len(request.symbols))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(fetch_symbol, request, sym): sym for sym in request.symbols}
+            for fut in as_completed(futures):
+                _, frame = fut.result()
+                if not frame.empty:
+                    frames.append(frame)
+
     if not frames:
         return pd.DataFrame(columns=["symbol", "provider", "open", "high", "low", "close", "volume"])
     return pd.concat(frames).sort_index()

@@ -1,4 +1,4 @@
-achestv2.misango.me {
+achestv2.arithmaxresearch.tech, achestv2.misango.me {
     encode gzip
     reverse_proxy api:8000
 }

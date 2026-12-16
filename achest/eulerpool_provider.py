@@ -814,6 +814,15 @@ class EulerpoolProvider:
         params = {} if expiration is None else {"expiration": expiration}
         return self._get(f"/market/options/{ticker}", **params)
 
+    def vix_term_structure(self, days: int = 30) -> pd.DataFrame:
+        """VIX futures term structure showing implied volatility across expirations."""
+        data = self._get("/market/vix/term-structure", days=days)
+        if isinstance(data, list):
+            return pd.DataFrame(data)
+        if isinstance(data, dict):
+            return pd.DataFrame([data])
+        return pd.DataFrame()
+
     def options_greeks(
         self, identifier: str, expiration: str | None = None,
     ) -> pd.DataFrame:

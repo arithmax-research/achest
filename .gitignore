@@ -1,7 +1,9 @@
 updating.md
 .env
+deploy_azure.sh
 /Data
 /Data_Pipeline/.env
+deploy_azure.sh
 **/__pycache__/**
 /arithmaxchest.egg-info
 /.pytest_cache
@@ -10,9 +12,11 @@ updating.md
 !/tests/test_ipc_daemon.py
 /dist
 /Custom_Downloads
-***.env***
+***.env
+deploy_azure.sh***
 llms-full.txt
 *.log
 *.json
 *.pid
 .txt.env
+deploy_azure.sh

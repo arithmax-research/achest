@@ -3,22 +3,41 @@
 achest_daemon.py — Fastest keepalive daemon for achest.q
 
 Clients:   q -> system(curl) -> daemon HTTP -> httpx pool -> FastAPI
-IPC mode:  q -> hopen          -> daemon IPC -> httpx pool -> FastAPI
+IPC mode:  q -> hopen          -> daemon IPC -> (cache | FastAPI)
+
+IPC replies are native q tables (kdb+ IPC type 98) - no text literal and no
+``value`` parsing on the q side.
+
+Modes (IPC):
+  ACHEST_DAEMON_LOCAL=1   serve in-process from achest's service + persistent
+                          cache (no HTTP hop). Run this on the same host as the
+                          provider keys / cache volume, e.g. feenqr-dev-vm.
+  (default)               proxy to the API at ACHEST_DAEMON_BASE_URL using
+                          Apache Arrow, then convert to a native q table.
 
 USAGE: python3 achest-kdb-q/achest_daemon.py [--port 9999]
        ACHEST_DAEMON_IPC=1 for q IPC mode (q `hopen` -> daemon).
        ACHEST_DAEMON_BASE_URL env overrides backend endpoint.
+       ACHEST_DAEMON_TOKEN (or DATA_API_TOKEN) is sent as the Bearer token.
 """
 from __future__ import annotations
-import argparse, json, os, socket, struct, sys, threading
+import argparse, io, json, os, socket, struct, sys, threading
 import httpx
 from datetime import date, timedelta
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 BASE_URL_ENV = "ACHEST_DAEMON_BASE_URL"
-DEFAULT_BASE_URL = "http://46.225.46.174:8001"
+DEFAULT_BASE_URL = "https://achestv2.arithmaxresearch.tech"
 _client = httpx.Client(timeout=httpx.Timeout(600, connect=10),
     limits=httpx.Limits(max_keepalive_connections=16, max_connections=32))
 IPC_MODE = os.environ.get("ACHEST_DAEMON_IPC") == "1"
+LOCAL_MODE = os.environ.get("ACHEST_DAEMON_LOCAL") == "1"
+DAEMON_TOKEN = os.environ.get("ACHEST_DAEMON_TOKEN") or os.environ.get("DATA_API_TOKEN", "")
+
+if LOCAL_MODE:
+    from dotenv import load_dotenv
+    load_dotenv()
 
 # ── HTTP handler (reliable) ────────────────────────────────────────
 
@@ -57,6 +76,27 @@ def handle_http(conn):
         conn.sendall(f"HTTP/1.1 502 Bad Gateway\r\nContent-Type:application/json\r\n"
             f"Content-Length:{len(err)}\r\nConnection:close\r\n\r\n{err}".encode())
     finally: conn.close()
+
+# ── data access for the IPC handler ─────────────────────────────────
+
+def get_frame(syms, st, en, res, prov):
+    """Return an OHLCV frame - in-process (cached) or via the API over Arrow."""
+    if LOCAL_MODE:
+        from achest.qbridge import cached_frame
+        return cached_frame(syms, date.fromisoformat(st), date.fromisoformat(en), res, prov)
+
+    import pyarrow.ipc as pa_ipc
+    body = {"symbols": syms, "start": st, "end": en,
+            "resolution": res, "provider": prov, "format": "arrow"}
+    hdrs = {"Content-Type": "application/json"}
+    if DAEMON_TOKEN:
+        hdrs["Authorization"] = f"Bearer {DAEMON_TOKEN}"
+    base = os.environ.get(BASE_URL_ENV, DEFAULT_BASE_URL).rstrip("/")
+    r = _client.post(base + "/v1/data", json=body, headers=hdrs)
+    if r.status_code != 200:
+        raise RuntimeError(f"API {r.status_code}: {r.text[:200]}")
+    return pa_ipc.open_stream(io.BytesIO(r.content)).read_pandas()
+
 
 # ── q IPC handler ──────────────────────────────────────────────────
 
@@ -158,24 +198,24 @@ def handle_ipc(conn):
             if not isinstance(args, list) or len(args) < 6:
                 continue
 
-            syms = args[1]
-            if isinstance(syms, list):
-                syms = ",".join(str(s) for s in syms if s is not None)
-            syms = str(syms) if syms else "BTCUSDT"
+            from achest.qbridge import cached_payload, frame_to_qipc, normalize_symbols
+            syms = normalize_symbols(args[1]) or ["BTCUSDT"]
             st = _days_to_iso(args[2], "2026-10-01")
             en = _days_to_iso(args[3], "2026-10-06")
             res = str(args[4]) if args[4] else "daily"
             prov = str(args[5]) if args[5] else "auto"
 
-            body = json.dumps({"symbols": [syms], "start": st, "end": en,
-                               "resolution": res, "provider": prov, "format": "q"})
-            hdrs = {"Content-Type": "application/json", "Accept-Encoding": "gzip"}
             try:
-                base = os.environ.get(BASE_URL_ENV, DEFAULT_BASE_URL).rstrip("/")
-                r = _client.post(base + "/v1/data", data=body, headers=hdrs)
-                payload = _q_string(endian, r.text)
+                payload = cached_payload(
+                    (tuple(syms), st, en, res, prov, endian),
+                    immutable=en < date.today().isoformat(),
+                    ttl=30.0,
+                    build=lambda: frame_to_qipc(get_frame(syms, st, en, res, prov), endian),
+                )
             except Exception as exc:
-                payload = _q_string(endian, f"daemon error: {exc}")
+                # q error response: type -128 followed by a null-terminated message
+                msg = f"achest: {exc}".replace("\x00", " ")
+                payload = bytes([0x80]) + msg.encode("utf-8", errors="replace") + b"\x00"
 
             # ── 3) send the sync response (type 2) ──
             header = bytes([e, 2, 0, 0]) + struct.pack(endian + "i", 8 + len(payload))
@@ -192,10 +232,11 @@ def run(port):
     srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
     srv.bind(("",port)); srv.listen(64)
     mode="IPC" if IPC_MODE else "HTTP"
-    base=os.environ.get(BASE_URL_ENV,DEFAULT_BASE_URL)
+    base="in-process cache" if (IPC_MODE and LOCAL_MODE) else os.environ.get(BASE_URL_ENV,DEFAULT_BASE_URL)
     print(f"achest-daemon: {mode} port {port} -> {base}",file=sys.stderr,flush=True)
     while True:
         conn,_=srv.accept()
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         tgt=handle_ipc if IPC_MODE else handle_http
         threading.Thread(target=tgt,args=(conn,),daemon=True).start()
 
