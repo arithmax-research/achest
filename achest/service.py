@@ -870,7 +870,7 @@ def to_lean_zip(frame: pd.DataFrame, resolution: str) -> dict[str, bytes]:
         # Price multiplier: 10 000 for equity / index / futures
         multiplier = _LEAN_PRICE_MULTIPLIER if asset_type in ("equity", "index", "futures") else 1
 
-        group_sorted = group.sort_index()
+        group_sorted = group.sort_index().dropna(subset=["open", "high", "low", "close"])
         # LEAN data files must NOT contain a header row — the first line has to
         # be a valid data row.  Build data rows only.
         lines: list[str] = []
@@ -894,7 +894,9 @@ def to_lean_zip(frame: pd.DataFrame, resolution: str) -> dict[str, bytes]:
                 float(row["low"]),
                 float(row["close"]),
             )
-            v = int(float(row["volume"]))
+            if not (pd.notna(o) and pd.notna(h) and pd.notna(l) and pd.notna(c)):
+                continue
+            v = int(float(row["volume"])) if pd.notna(row["volume"]) else 0
 
             if multiplier == 1:
                 lines.append(f"{time_str},{o},{h},{l},{c},{v}")
