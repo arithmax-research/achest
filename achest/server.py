@@ -149,8 +149,8 @@ def _fundamentals_with_offload(identifier: str, data_type: str, eulerpool_loader
     def _load():
         offload = os.getenv("OFFLOAD_FUNDAMENTALS", "0") == "1"
         if offload:
-            from .providers_extra import fetch_eodhd_fundamentals, fetch_simfin_fundamentals
-            for fn in (fetch_simfin_fundamentals, fetch_eodhd_fundamentals):
+            from .providers_extra import fetch_eodhd_fundamentals, fetch_finnhub_fundamentals, fetch_simfin_fundamentals
+            for fn in (fetch_simfin_fundamentals, fetch_finnhub_fundamentals, fetch_eodhd_fundamentals):
                 try:
                     res = fn(identifier, data_type)
                     if res:
@@ -160,8 +160,8 @@ def _fundamentals_with_offload(identifier: str, data_type: str, eulerpool_loader
         try:
             return eulerpool_loader()
         except Exception:
-            from .providers_extra import fetch_eodhd_fundamentals, fetch_simfin_fundamentals
-            for fn in (fetch_simfin_fundamentals, fetch_eodhd_fundamentals):
+            from .providers_extra import fetch_eodhd_fundamentals, fetch_finnhub_fundamentals, fetch_simfin_fundamentals
+            for fn in (fetch_simfin_fundamentals, fetch_finnhub_fundamentals, fetch_eodhd_fundamentals):
                 try:
                     res = fn(identifier, data_type)
                     if res:

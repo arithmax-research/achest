@@ -27,6 +27,7 @@ DEFAULT_PROVIDER_CONFIGS: dict[str, ProviderConfig] = {
     "api_ninjas": ProviderConfig("api_ninjas", cost_tier=1, rpm_limit=30),
     "simfin": ProviderConfig("simfin", cost_tier=1, rpm_limit=20),
     "business_quant": ProviderConfig("business_quant", cost_tier=1, rpm_limit=20),
+    "finnhub": ProviderConfig("finnhub", cost_tier=1, rpm_limit=55),
     "alpaca": ProviderConfig("alpaca", cost_tier=1, rpm_limit=60),
     "tiingo": ProviderConfig("tiingo", cost_tier=1, rpm_limit=50),
     "alpha_vantage": ProviderConfig("alpha_vantage", cost_tier=1, rpm_limit=5),

@@ -426,3 +426,121 @@ def fetch_business_quant_fundamentals(ticker: str) -> dict | list | None:
     if resp.status_code != 200:
         return None
     return resp.json()
+
+
+# ── Finnhub ──────────────────────────────────────────────────────────────
+
+_FINNHUB_RES = {
+    "minute": "1",
+    "hour": "60",
+    "daily": "D",
+    "weekly": "W",
+    "monthly": "M",
+}
+
+
+def _finnhub_key() -> str:
+    return _clean_env("FINNHUB_API_KEY") or _clean_env("FINNHUB")
+
+
+def fetch_finnhub(symbol: str, request: Any) -> pd.DataFrame:
+    api_key = _finnhub_key()
+    if not api_key:
+        raise RuntimeError("FINNHUB_API_KEY is not configured")
+    res = _FINNHUB_RES.get(request.resolution)
+    if not res:
+        raise ValueError(f"Finnhub does not support {request.resolution}")
+
+    clean = symbol.upper().strip()
+    start_ts = int(datetime(request.start.year, request.start.month, request.start.day, tzinfo=timezone.utc).timestamp())
+    end_ts = int(datetime(request.end.year, request.end.month, request.end.day, 23, 59, 59, tzinfo=timezone.utc).timestamp())
+
+    if clean.endswith(("USDT", "USDC")):
+        endpoint = "https://finnhub.io/api/v1/crypto/candle"
+        fh_sym = f"BINANCE:{clean}"
+    elif clean.endswith("-USD"):
+        endpoint = "https://finnhub.io/api/v1/crypto/candle"
+        fh_sym = f"BINANCE:{clean[:-4]}USDT"
+    elif "/" in clean or (len(clean) == 6 and clean.isalpha() and clean[:3] in {"EUR", "GBP", "USD", "JPY", "CHF", "AUD", "NZD", "CAD"}):
+        endpoint = "https://finnhub.io/api/v1/forex/candle"
+        pair = clean.replace("/", "_").replace("-", "_")
+        if "_" not in pair and len(pair) == 6:
+            pair = f"{pair[:3]}_{pair[3:]}"
+        fh_sym = f"OANDA:{pair}"
+    else:
+        endpoint = "https://finnhub.io/api/v1/stock/candle"
+        fh_sym = clean
+
+    resp = _SESSION.get(
+        endpoint,
+        params={"symbol": fh_sym, "resolution": res, "from": start_ts, "to": end_ts, "token": api_key},
+        timeout=_TIMEOUT,
+    )
+    if resp.status_code == 429:
+        raise RuntimeError("429 Finnhub rate limit")
+    if resp.status_code == 403 and endpoint.endswith("/stock/candle"):
+        # Free tier restricts /stock/candle; fall back to /quote for current bar
+        q = _SESSION.get("https://finnhub.io/api/v1/quote", params={"symbol": fh_sym, "token": api_key}, timeout=_TIMEOUT)
+        if q.status_code == 429:
+            raise RuntimeError("429 Finnhub rate limit")
+        q.raise_for_status()
+        qd = q.json()
+        if qd.get("c") and qd.get("t"):
+            ts = datetime.fromtimestamp(int(qd["t"]), tz=timezone.utc)
+            return _normalize_bars([{
+                "timestamp": ts,
+                "open": qd.get("o", qd["c"]),
+                "high": qd.get("h", qd["c"]),
+                "low": qd.get("l", qd["c"]),
+                "close": qd["c"],
+                "volume": 0.0,
+            }])
+        return _empty_ohlcv()
+
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("s") != "ok":
+        return _empty_ohlcv()
+
+    ts_list = data.get("t") or []
+    o_list = data.get("o") or []
+    h_list = data.get("h") or []
+    l_list = data.get("l") or []
+    c_list = data.get("c") or []
+    v_list = data.get("v") or [0.0] * len(ts_list)
+    bars = [
+        {
+            "timestamp": datetime.fromtimestamp(int(t), tz=timezone.utc),
+            "open": o_list[i],
+            "high": h_list[i],
+            "low": l_list[i],
+            "close": c_list[i],
+            "volume": v_list[i] if i < len(v_list) else 0.0,
+        }
+        for i, t in enumerate(ts_list)
+    ]
+    return _normalize_bars(bars)
+
+
+def fetch_finnhub_fundamentals(ticker: str, data_type: str = "overview") -> dict | list | None:
+    api_key = _finnhub_key()
+    if not api_key:
+        return None
+    clean = ticker.upper().strip()
+    if data_type in ("overview", "profile"):
+        resp = _SESSION.get(
+            "https://finnhub.io/api/v1/stock/profile2",
+            params={"symbol": clean, "token": api_key},
+            timeout=_TIMEOUT,
+        )
+        if resp.status_code == 200 and resp.json():
+            return resp.json()
+    if data_type == "metrics":
+        resp = _SESSION.get(
+            "https://finnhub.io/api/v1/stock/metric",
+            params={"symbol": clean, "metric": "all", "token": api_key},
+            timeout=_TIMEOUT,
+        )
+        if resp.status_code == 200 and resp.json():
+            return resp.json()
+    return None

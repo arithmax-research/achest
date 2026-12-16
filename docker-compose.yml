@@ -34,6 +34,7 @@ services:
       BUSINESS_QUANT: ${BUSINESS_QUANT:-}
       TWELVE_DATA_API: ${TWELVE_DATA_API:-}
       EOD_HISTORICAL_DATA_API: ${EOD_HISTORICAL_DATA_API:-}
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
       ACHEST_CACHE_DIR: /app/.cache
     volumes:
       - achest_cache:/app/.cache

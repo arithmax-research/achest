@@ -15,6 +15,7 @@ from .providers_extra import (
     fetch_api_ninjas,
     fetch_business_quant,
     fetch_eodhd,
+    fetch_finnhub,
     fetch_marketstack,
     fetch_simfin,
     fetch_twelve_data,
@@ -95,6 +96,10 @@ PROVIDER_CAPABILITIES = {
     "business_quant": {
         "assets": {"equity"},
         "resolutions": {"daily"},
+    },
+    "finnhub": {
+        "assets": {"equity", "etf", "crypto", "forex"},
+        "resolutions": {"minute", "hour", "daily", "weekly", "monthly"},
     },
 }
 FUTURES_ROOTS = {"ES", "NQ", "YM", "RTY", "CL", "GC", "SI", "ZB", "ZN", "NG", "ZS", "ZC", "ZW"}
@@ -269,6 +274,7 @@ _PROVIDER_KEY_MAP = {
     "api_ninjas": "API_NINJAS_API",
     "simfin": "SIM_FIN_API",
     "business_quant": "BUSINESS_QUANT",
+    "finnhub": "FINNHUB_API_KEY",
 }
 
 
@@ -281,6 +287,8 @@ def _provider_key_configured(provider: str) -> bool:
         return bool(os.getenv("EULERPOOL_API_KEY") or os.getenv("EULER_TOKEN"))
     if provider == "databento":
         return bool(os.getenv("DATA_BENTO_API_KEY") or os.getenv("DATABENTO_API_KEY"))
+    if provider == "finnhub":
+        return bool(os.getenv("FINNHUB_API_KEY") or os.getenv("FINNHUB"))
     return bool(os.getenv(env_var))
 
 
@@ -718,6 +726,7 @@ _FETCHERS = {
     "api_ninjas": fetch_api_ninjas,
     "simfin": fetch_simfin,
     "business_quant": fetch_business_quant,
+    "finnhub": fetch_finnhub,
 }
 
 
