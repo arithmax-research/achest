@@ -327,7 +327,11 @@ def _yahoo(symbol: str, request: DataRequest) -> pd.DataFrame:
     adjusted_end = (request.end + timedelta(days=1)).isoformat()
 
     interval = {"minute": "1m", "hour": "1h", "daily": "1d"}[request.resolution]
-    history = yf.Ticker(symbol).history(
+    yf_symbol = symbol
+    fx = _forex_pair(symbol)
+    if fx is not None:
+        yf_symbol = f"{fx[0]}{fx[1]}=X"
+    history = yf.Ticker(yf_symbol).history(
         start=request.start.isoformat(), end=adjusted_end, interval=interval, auto_adjust=False
     )
     if history.empty:
@@ -522,14 +526,14 @@ def _databento(symbol: str, request: DataRequest) -> pd.DataFrame:
 
 def _fred(symbol: str, request: DataRequest) -> pd.DataFrame:
     """Fetch economic indicators from FRED."""
-    key = os.getenv("FRED_API_KEY")
+    key = (os.getenv("FRED_API_KEY") or "").strip().strip("\"'")
     if not key:
         raise RuntimeError("FRED_API_KEY is not configured on the server")
     response = requests.get(
         "https://api.stlouisfed.org/fred/series/observations",
         params={"series_id": symbol, "api_key": key, "file_type": "json",
                 "observation_start": request.start.isoformat(), "observation_end": request.end.isoformat()},
-        timeout=60,
+        timeout=20,
     )
     response.raise_for_status()
     rows = response.json().get("observations", [])

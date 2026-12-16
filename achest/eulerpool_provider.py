@@ -71,7 +71,7 @@ class EulerpoolProvider:
         api_key: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         session: requests.Session | None = None,
-        timeout: int = 60,
+        timeout: int = 15,
     ):
         self.api_key = api_key or os.getenv(_ENV_KEY) or os.getenv(_ENV_TOKEN)
         if not self.api_key:
