@@ -126,13 +126,17 @@ class DataCache:
                     return df.copy(deep=True)
                 del self._ram_frames[h]
 
-        if is_immutable and self._disk_enabled:
+        if self._disk_enabled:
             pq_path = self._frames_dir / f"{h}.parquet"
             if pq_path.exists():
                 try:
+                    if not is_immutable:
+                        age = time.time() - pq_path.stat().st_mtime
+                        if age >= ttl:
+                            raise TimeoutError("expired")
                     df = pd.read_parquet(pq_path)
                     with self._lock:
-                        self._ram_frames[h] = (time.monotonic(), True, df.copy(deep=True))
+                        self._ram_frames[h] = (time.monotonic(), is_immutable, df.copy(deep=True))
                         self._ram_frames.move_to_end(h)
                         while len(self._ram_frames) > self._max_ram_frames:
                             self._ram_frames.popitem(last=False)
@@ -153,7 +157,7 @@ class DataCache:
             while len(self._ram_frames) > self._max_ram_frames:
                 self._ram_frames.popitem(last=False)
 
-        if is_immutable and self._disk_enabled and not frame.empty:
+        if self._disk_enabled and not frame.empty:
             pq_path = self._frames_dir / f"{h}.parquet"
             tmp_path = self._frames_dir / f"{h}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:

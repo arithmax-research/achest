@@ -35,8 +35,8 @@ load_dotenv()
 app = FastAPI(title="Central Market Data API", version="0.5.0")
 app.add_middleware(GZipMiddleware, minimum_size=1000)  # compress responses >1KB
 
-_DATA_CACHE_TTL = float(os.getenv("DATA_CACHE_TTL_SECONDS", "60"))
-_HOT_CACHE_TTL = float(os.getenv("HOT_CACHE_TTL_SECONDS", "30"))
+_DATA_CACHE_TTL = float(os.getenv("DATA_CACHE_TTL_SECONDS", "900"))
+_HOT_CACHE_TTL = float(os.getenv("HOT_CACHE_TTL_SECONDS", "300"))
 _FUNDAMENTALS_CACHE_TTL = float(os.getenv("FUNDAMENTALS_CACHE_TTL_SECONDS", "300"))
 _EXTENDED_CACHE_TTL = float(os.getenv("EXTENDED_CACHE_TTL_SECONDS", "60"))
 
