@@ -5,7 +5,7 @@ from .client import MarketDataClient
 from .eulerpool_provider import EulerpoolProvider
 from .service import to_lean_zip, to_q_table
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 
 def beautify(data):

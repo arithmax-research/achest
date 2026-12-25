@@ -11,6 +11,7 @@ deploy_azure.sh
 !/tests/test_lean_zip_format.py
 !/tests/test_ipc_daemon.py
 /dist
+/build
 /Custom_Downloads
 ***.env
 deploy_azure.sh***

@@ -4,7 +4,7 @@
 import pandas as pd
 from achest import MarketDataClient
 
-client = MarketDataClient('https://achestv2.misango.me')
+client = MarketDataClient('https://achestv2.arithmaxresearch.tech')
 raw = client.get(['AAPL'], '2026-09-01', '2026-09-23', 'daily' '', provider='yahoo')
 client.close()
 
